@@ -53,7 +53,8 @@
     desert:  [0.00, 0.00, 0.22, 0.34, 0.36, 0.08, 0.00],
     forest:  [0.32, 0.38, 0.00, 0.00, 0.07, 0.06, 0.17],
     meadow:  [0.10, 0.30, 0.00, 0.00, 0.12, 0.06, 0.42],
-    volc:    [0.00, 0.00, 0.00, 0.00, 0.52, 0.42, 0.06]
+    volc:    [0.00, 0.00, 0.00, 0.00, 0.52, 0.42, 0.06],
+    coast:   [0.03, 0.05, 0.64, 0.00, 0.20, 0.02, 0.06]
   };
   // wind sway amplitude per prop type (stored in the instance tint alpha)
   const SWAY = {
@@ -62,8 +63,8 @@
   };
 
   function pickType(r, b) {
-    const keys = ['snow', 'desert', 'forest', 'meadow', 'volc'];
-    const ws = [b.snow, b.desert, b.forest, b.meadow, b.volc];
+    const keys = ['snow', 'desert', 'forest', 'meadow', 'volc', 'coast'];
+    const ws = [b.snow, b.desert, b.forest, b.meadow, b.volc, b.coast];
     let total = 0;
     const acc = [];
     for (let i = 0; i < keys.length; i++) {
@@ -233,8 +234,12 @@
       const b = Biome.at(wx, wz);
       // thin out inside the volcanic core a little
       let type = pickType(rnd, b);
-      // palms only grow near water in the desert (oases / lakesides)
-      if (type === 'palm' && y > WATER + 6.5) type = rnd() < 0.5 ? 'cactus' : 'rock';
+      // palms only grow near water (oases / lakesides / coasts).
+      // elsewhere they fall back to dry scrub or rock.
+      if (type === 'palm' && y > WATER + 6.5) {
+        type = b.coast > 0.35 ? (rnd() < 0.55 ? 'bush' : 'rock')
+                              : (rnd() < 0.5 ? 'cactus' : 'rock');
+      }
       let scale = 0.8 + rnd() * 0.9;
       if (type === 'rock') scale = 0.5 + rnd() * 1.9 + Math.min(1.2, Math.abs(t) / 120);
       else if (type === 'cactus') scale = 0.65 + rnd() * 0.75;
@@ -246,7 +251,7 @@
       const tiltX = (rnd() - 0.5) * 0.10, tiltZ = (rnd() - 0.5) * 0.10;
       // snow-dusted / sun-bleached / autumn tint
       let tint = [0.92 + rnd() * 0.16, 0.92 + rnd() * 0.16, 0.90 + rnd() * 0.16];
-      const wsum = b.snow + b.desert + b.forest + b.meadow + b.volc + 1e-4;
+      const wsum = b.snow + b.desert + b.forest + b.meadow + b.volc + b.coast + 1e-4;
       const snowK = b.snow / wsum, volcK = b.volc / wsum, desK = b.desert / wsum;
       tint = [tint[0] * (1 - 0.35 * snowK + 0.08 * desK) * (1 - 0.55 * volcK),
               tint[1] * (1 - 0.18 * snowK + 0.02 * desK) * (1 - 0.58 * volcK),
@@ -274,7 +279,9 @@
       if (y < WATER + 0.35) continue;
       if (DD.Structs && DD.Structs.blocked(s, Math.abs(t))) continue;
       const b = Biome.at(wx, wz);
-      const wsum = b.snow + b.desert + b.forest + b.meadow + b.volc + 1e-4;
+      // sandy beach strip: no grass or flowers on the sand
+      if (b.coast > 0.30 && y < WATER + 3.3) continue;
+      const wsum = b.snow + b.desert + b.forest + b.meadow + b.volc + b.coast + 1e-4;
       const lush = (b.meadow + b.forest * 0.58) / wsum;
       const dry = b.desert / wsum;
       if (isFlower) {

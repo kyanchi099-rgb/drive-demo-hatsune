@@ -5,6 +5,7 @@
   'use strict';
   const M = DD.M;
   const sin = Math.sin, cos = Math.cos;
+  const WATER = 3.0;      // global water plane height (also exported as DD.Terrain.WATER)
 
   // ======================= road centerline ============================
   // s = distance travelled (metres). The car moves towards -Z.
@@ -51,6 +52,16 @@
     }
   };
 
+  // coast field: long stretches where the road runs beside the sea
+  function coastField(wx, wz) {
+    return M.fbm2(wx * 0.00082 - 37.0, wz * 0.00082 + 23.0, 3) +
+           0.35 * M.fbm2(wx * 0.00036 + 14.0, wz * 0.00036 - 8.0, 2);
+  }
+  // which side is the sea on along the road (slowly varying, +1 = right)
+  function coastSide(s) {
+    return Math.sin(s * 0.00150 + 0.7) + 0.35 * Math.sin(s * 0.00047 - 2.1);
+  }
+
   // ======================= biome field ================================
   function biomeAt(wx, wz) {
     const temp = M.fbm2(wx * 0.00110 + 11.3, wz * 0.00110 - 4.7, 3) +
@@ -59,17 +70,21 @@
                   0.3 * M.fbm2(wx * 0.00310 + 5.5, wz * 0.00310 + 9.1, 2);
     const autumn = M.fbm2(wx * 0.00230 + 41.0, wz * 0.00230 - 27.0, 2);
     const volc = M.smoothstep(0.42, 0.62, M.fbm2(wx * 0.00060 + 70.0, wz * 0.00060 + 55.0, 2));
+    let coast = M.smoothstep(0.19, 0.36, coastField(wx, wz));
 
     let snow = M.smoothstep(-0.02, -0.42, temp);
     let desert = M.smoothstep(0.02, -0.30, moist) * (1 - snow);
     let forest = M.smoothstep(-0.12, 0.25, moist) * (1 - snow) * (1 - desert);
     let meadow = Math.max(0, 1 - snow - desert - forest);
+    // coastal stretches take over a share of whatever biome is there
+    const keepC = 1 - coast;
+    snow *= keepC; desert *= keepC; forest *= keepC; meadow *= keepC;
     // volcanic terrain replaces whatever is there
     const keep = 1 - volc;
-    snow *= keep; desert *= keep; forest *= keep; meadow *= keep;
+    snow *= keep; desert *= keep; forest *= keep; meadow *= keep; coast *= keep;
 
     return { snow: snow, desert: desert, forest: forest, meadow: meadow,
-             volc: volc, autumn: M.clamp(autumn * 1.4 + 0.15, 0, 1),
+             volc: volc, coast: coast, autumn: M.clamp(autumn * 1.4 + 0.15, 0, 1),
              temp: temp, moist: moist };
   }
 
@@ -79,6 +94,7 @@
     desert:  { g: [0.72, 0.52, 0.30], g2: [0.84, 0.66, 0.40], rock: [0.66, 0.47, 0.32] },
     forest:  { g: [0.23, 0.35, 0.15], g2: [0.34, 0.42, 0.20], rock: [0.46, 0.43, 0.38] },
     meadow:  { g: [0.30, 0.41, 0.17], g2: [0.44, 0.50, 0.23], rock: [0.50, 0.47, 0.40] },
+    coast:   { g: [0.36, 0.42, 0.24], g2: [0.50, 0.51, 0.31], rock: [0.52, 0.49, 0.42] },
     volc:    { g: [0.21, 0.18, 0.18], g2: [0.33, 0.26, 0.24], rock: [0.20, 0.17, 0.17] }
   };
 
@@ -91,10 +107,10 @@
   // ground colour (0..1 rgb) for a point, before lighting
   function groundColor(wx, wz, slope, h, b) {
     b = b || biomeAt(wx, wz);
-    const wsum = b.snow + b.desert + b.forest + b.meadow + b.volc + 1e-5;
+    const wsum = b.snow + b.desert + b.forest + b.meadow + b.coast + b.volc + 1e-5;
     let c = [0, 0, 0];
-    const keys = ['snow', 'desert', 'forest', 'meadow', 'volc'];
-    const ws = [b.snow, b.desert, b.forest, b.meadow, b.volc];
+    const keys = ['snow', 'desert', 'forest', 'meadow', 'coast', 'volc'];
+    const ws = [b.snow, b.desert, b.forest, b.meadow, b.coast, b.volc];
     for (let i = 0; i < keys.length; i++) {
       const p = PAL[keys[i]];
       const w = ws[i] / wsum;
@@ -116,28 +132,39 @@
     if (alt > 0) c = mix3(c, [0.93, 0.95, 0.98], alt);
     // dark volcanic ash streaks
     if (b.volc > 0.05) c = mix3(c, [0.20, 0.17, 0.16], b.volc * 0.55);
+    // sandy beach strip around the waterline on coastal stretches
+    if (b.coast > 0.04) {
+      const sandK = M.smoothstep(WATER + 3.1, WATER + 0.25, h) * M.smoothstep(0.06, 0.42, b.coast);
+      if (sandK > 0) {
+        const sn = M.fbm2(wx * 0.09 + 5.0, wz * 0.09 + 1.0, 2) * 0.5 + 0.5;
+        c = mix3(c, mix3([0.76, 0.68, 0.50], [0.90, 0.82, 0.62], sn), sandK);
+      }
+    }
     return c;
   }
 
   function biomeName(wx, wz) {
     const b = biomeAt(wx, wz);
-    if (b.volc > 0.5) return 'VOLCANIC WASTE';
-    if (b.snow > 0.5) return 'SNOWFIELDS';
-    if (b.desert > 0.5) return 'DESERT';
-    if (b.forest > 0.5) return 'FOREST';
-    return 'MEADOW';
+    // report the dominant weight, so blends never flash a third biome
+    let name = 'VOLCANIC WASTE', best = b.volc;
+    if (b.coast > best) { name = 'COAST'; best = b.coast; }
+    if (b.snow > best) { name = 'SNOWFIELDS'; best = b.snow; }
+    if (b.desert > best) { name = 'DESERT'; best = b.desert; }
+    if (b.forest > best) { name = 'FOREST'; best = b.forest; }
+    if (b.meadow > best) { name = 'MEADOW'; best = b.meadow; }
+    return name;
   }
 
   // linear-light aerial haze per biome (matches sky horizon)
   const HAZE = {
     snow: [0.42, 0.56, 0.76], desert: [0.56, 0.48, 0.36], forest: [0.34, 0.50, 0.66],
-    meadow: [0.34, 0.50, 0.64], volc: [0.30, 0.25, 0.24]
+    meadow: [0.34, 0.50, 0.64], coast: [0.40, 0.56, 0.74], volc: [0.30, 0.25, 0.24]
   };
   function hazeColor(wx, wz) {
     const b = biomeAt(wx, wz);
-    const ws = [b.snow, b.desert, b.forest, b.meadow, b.volc];
-    const keys = ['snow', 'desert', 'forest', 'meadow', 'volc'];
-    const sum = b.snow + b.desert + b.forest + b.meadow + b.volc + 1e-5;
+    const ws = [b.snow, b.desert, b.forest, b.meadow, b.coast, b.volc];
+    const keys = ['snow', 'desert', 'forest', 'meadow', 'coast', 'volc'];
+    const sum = b.snow + b.desert + b.forest + b.meadow + b.coast + b.volc + 1e-5;
     let c = [0, 0, 0];
     for (let i = 0; i < keys.length; i++) {
       const h = HAZE[keys[i]], w = ws[i] / sum;
@@ -177,6 +204,20 @@
       M.fbm2(wx * 0.0022 + 61.0, wz * 0.0022 - 44.0, 3)) * M.smoothstep(30, 90, d);
     y -= lake * 12;
 
+    // coast: on the seaward side the ground shelves gently down into the sea
+    const cw = biomeAt(wx, wz).coast;
+    if (cw > 0.002) {
+      const sr = M.smoothstep(-0.25, 0.25, coastSide(s));
+      const seaSide = t >= 0 ? sr : 1 - sr;
+      if (seaSide > 0.001) {
+        // the shoreline sits 25-45 m out, falling away from the road shoulder
+        const shoreD = Math.max(22, 17 + (ry - WATER) * 1.15 + 8 * Math.sin(s * 0.013 + 1.3));
+        const k = M.smoothstep(10.2, shoreD, d) * seaSide * cw;
+        const ty = Math.min(y, WATER - 3.4);   // gentle seabed below the water plane
+        y += (ty - y) * k;
+      }
+    }
+
     // bridges carve a lake gorge, tunnels raise a hill over the road
     if (DD.Structs) y = DD.Structs.modify(s, t, y, ry);
 
@@ -186,7 +227,7 @@
   DD.Road = Road;
   DD.Biome = {
     at: biomeAt, groundColor: groundColor, name: biomeName,
-    haze: hazeColor, palettes: PAL
+    haze: hazeColor, palettes: PAL, coastSide: coastSide
   };
-  DD.Terrain = { height: terrainHeight, WATER: 3.0 };
+  DD.Terrain = { height: terrainHeight, WATER: WATER };
 })(window.DD = window.DD || {});

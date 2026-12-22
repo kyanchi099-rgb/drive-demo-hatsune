@@ -107,8 +107,8 @@
     this.revGain = 0;
 
     // smoothed environment params
-    this.b = { snow: 0, desert: 0, forest: 0, meadow: 1, volc: 0 };
-    this.bT = { snow: 0, desert: 0, forest: 0, meadow: 1, volc: 0 };
+    this.b = { snow: 0, desert: 0, forest: 0, meadow: 1, volc: 0, coast: 0 };
+    this.bT = { snow: 0, desert: 0, forest: 0, meadow: 1, volc: 0, coast: 0 };
     this.nightK = 0; this.dayK = 1; this.warmK = 0;
     this.waterK = 0; this.waterT = 0; this.bridgeK = 0; this.bridgeT = 0;
     this.slowT = 0;
@@ -614,9 +614,9 @@
     if (this.slowT <= 0) {
       this.slowT = 0.16;
       const b = DD.Biome.at(st.wx, st.wz);
-      const ws = b.snow + b.desert + b.forest + b.meadow + b.volc + 1e-4;
+      const ws = b.snow + b.desert + b.forest + b.meadow + b.volc + b.coast + 1e-4;
       this.bT.snow = b.snow / ws; this.bT.desert = b.desert / ws; this.bT.forest = b.forest / ws;
-      this.bT.meadow = b.meadow / ws; this.bT.volc = b.volc / ws;
+      this.bT.meadow = b.meadow / ws; this.bT.volc = b.volc / ws; this.bT.coast = b.coast / ws;
 
       const W = DD.Terrain.WATER;
       const y1 = DD.Terrain.height(s, 46), y2 = DD.Terrain.height(s, -46);
@@ -715,13 +715,14 @@
     // ----- ambience levels
     const dry = 1 - 0.94 * tun;
     const nature = 1 - 0.85 * b.snow - 0.65 * b.volc;
-    const rLife = (0.55 * b.forest + 0.75 * b.meadow + 0.30 * b.desert) * Math.max(0, nature);
+    const rLife = (0.55 * b.forest + 0.75 * b.meadow + 0.30 * b.desert + 0.22 * b.coast) * Math.max(0, nature);
     const nightLife = this.nightK * rLife * dry;
     const dayLife = this.dayK * rLife * dry;
     const birdK = dayLife * (0.78 + 0.42 * this.warmK) + this.dayK * b.snow * 0.05 * dry;
     const owlK = this.nightK * (0.85 * b.forest + 0.55 * b.meadow) * dry;
     const wave = Math.pow(0.5 + 0.5 * Math.sin(this.animT * 0.85 + Math.sin(this.animT * 0.23) * 1.6), 1.6);
-    const wk = this.waterK * dry;
+    // coast stretches always carry the surf in and out, on top of lake/bridge proximity
+    const wk = Math.min(1, this.waterK + b.coast * 0.55) * dry;
 
     // ----- apply to nodes
     if (ctx && n) {
