@@ -111,6 +111,10 @@
     this.bT = { snow: 0, desert: 0, forest: 0, meadow: 1, volc: 0, coast: 0 };
     this.nightK = 0; this.dayK = 1; this.warmK = 0;
     this.waterK = 0; this.waterT = 0; this.bridgeK = 0; this.bridgeT = 0;
+    // smoothed weather params (set from main.js every frame)
+    this.rainK = 0; this.snowK = 0; this.stormK = 0; this.cloudK = 0;
+    this.windK = 0; this.fogK = 0;
+    this.rainHi = 0; this.rainMid = 0; this.rainLow = 0; this.wxWind = 0;
     this.slowT = 0;
     this.prevS = null;
 
@@ -303,6 +307,24 @@
     const snowBP = bp('bandpass', 178, 3.0);
     loop(n.brown, 2.4).connect(snowBP); snowBP.connect(n.snowGain); n.snowGain.connect(n.ambBus);
 
+    // ---- weather layers: rain hiss + body + storm rumble + gusting wind
+    n.rainBus = gain(1);
+    n.rainHiGain = gain(0);
+    n.rainMidGain = gain(0);
+    n.rainLowGain = gain(0);
+    const rHi = bp('bandpass', 3100, 0.32);
+    loop(n.white, 0.62).connect(rHi); rHi.connect(n.rainHiGain); n.rainHiGain.connect(n.rainBus);
+    const rMid = bp('bandpass', 980, 0.42);
+    loop(n.pink, 2.25).connect(rMid); rMid.connect(n.rainMidGain); n.rainMidGain.connect(n.rainBus);
+    const rLow = bp('lowpass', 200, 0.6);
+    loop(n.brown, 1.73).connect(rLow); rLow.connect(n.rainLowGain); n.rainLowGain.connect(n.rainBus);
+    n.rainAna = meter(n.rainBus, 'rainMeter');
+    n.rainAna.connect(n.dry);
+    // weather wind is separate from the speed wind so it is audible at rest
+    n.wxWindGain = gain(0);
+    n.wxWindBP = bp('bandpass', 300, 0.55);
+    loop(n.brown, 0.95).connect(n.wxWindBP); n.wxWindBP.connect(n.wxWindGain); n.wxWindGain.connect(n.ambBus);
+
     ctx.onstatechange = function () {
       if (ctx.state === 'running') self.applyMaster();
       self.emit();
@@ -399,11 +421,15 @@
   AudioEngine.prototype.levels = function () {
     const out = {
       state: this.ctx ? this.ctx.state : 'none', ui: this.uiState(), enabled: this.enabled,
-      t: this.ctx ? +this.ctx.currentTime.toFixed(2) : 0
+      t: this.ctx ? +this.ctx.currentTime.toFixed(2) : 0,
+      weather: {
+        rain: +this.rainK.toFixed(2), snow: +this.snowK.toFixed(2), storm: +this.stormK.toFixed(2),
+        cloud: +this.cloudK.toFixed(2), wind: +this.windK.toFixed(2), fog: +this.fogK.toFixed(2)
+      }
     };
     if (!this.ctx || !this.n) return out;
     const buf = this._lbuf || (this._lbuf = new Float32Array(1024));
-    const map = { master: 'anaMaster', engine: 'engMeter', road: 'roadMeter', wind: 'windMeter', amb: 'ambMeter', fx: 'fxMeter' };
+    const map = { master: 'anaMaster', engine: 'engMeter', road: 'roadMeter', wind: 'windMeter', amb: 'ambMeter', fx: 'fxMeter', rain: 'rainMeter' };
     for (const k in map) {
       const a = this.n[map[k]];
       if (!a) continue;
@@ -602,6 +628,57 @@
     }
   };
 
+  // thunder: rolling low rumble + optional sharp crack for a close strike.
+  // `delay` lets the flash arrive first and the sound catch up afterwards.
+  AudioEngine.prototype.playThunder = function (delay, strength) {
+    const ctx = this.ctx, n = this.n;
+    if (!ctx || !n) return;
+    strength = clamp(strength === undefined ? 0.8 : strength, 0.15, 1.2);
+    const rnd = this.rnd;
+    const t0 = ctx.currentTime + Math.max(0.02, delay || 0);
+    const dur = 2.8 + rnd() * 1.8 + strength * 0.9;
+    const out = n.fxSum || n.dry;
+    const self = this;
+
+    function rumble(start, length, peak, cutoff, rate) {
+      const src = ctx.createBufferSource();
+      src.buffer = n.brown; src.loop = true; src.playbackRate.value = rate;
+      const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.Q.value = 0.7;
+      lp.frequency.setValueAtTime(cutoff, start);
+      lp.frequency.exponentialRampToValueAtTime(70, start + length * 0.85);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, start);
+      g.gain.exponentialRampToValueAtTime(peak, start + 0.05);
+      g.gain.exponentialRampToValueAtTime(peak * 0.38, start + 0.28);
+      g.gain.exponentialRampToValueAtTime(peak * (0.62 + 0.2 * rnd()), start + 0.58 + rnd() * 0.3);
+      g.gain.exponentialRampToValueAtTime(peak * 0.22, start + length * 0.46 + rnd() * 0.25);
+      g.gain.exponentialRampToValueAtTime(peak * (0.24 + 0.12 * rnd()), start + length * 0.68 + rnd() * 0.25);
+      g.gain.exponentialRampToValueAtTime(0.0001, start + length);
+      src.connect(lp); lp.connect(g); g.connect(out);
+      src.start(start, rnd() * 2.4); src.stop(start + length + 0.2);
+      src.onended = function () { try { src.disconnect(); lp.disconnect(); g.disconnect(); } catch (err) {} };
+    }
+    rumble(t0, dur, 0.34 * strength, 240 + 200 * strength, 0.74 + rnd() * 0.24);
+    if (strength > 0.35) {
+      rumble(t0 + 0.28 + rnd() * 0.2, dur * 0.72, 0.20 * strength, 180 + 130 * strength, 0.66 + rnd() * 0.2);
+    }
+    if (strength > 0.5) {
+      // close-strike crack: broadband snap that decays quickly
+      const ns = ctx.createBufferSource(); ns.buffer = n.white;
+      const bp = ctx.createBiquadFilter(); bp.type = 'bandpass';
+      bp.frequency.value = 950 + 500 * rnd(); bp.Q.value = 0.45;
+      const ng = ctx.createGain();
+      const tc = t0 + 0.02, pick = 0.30 * strength, tail = 0.55 + rnd() * 0.25;
+      ng.gain.setValueAtTime(0.0001, tc);
+      ng.gain.exponentialRampToValueAtTime(pick, tc + 0.008);
+      ng.gain.exponentialRampToValueAtTime(pick * 0.18, tc + 0.12);
+      ng.gain.exponentialRampToValueAtTime(0.0001, tc + tail);
+      ns.connect(bp); bp.connect(ng); ng.connect(out);
+      ns.start(tc, rnd() * 2.0); ns.stop(tc + tail + 0.1);
+      ns.onended = function () { try { ns.disconnect(); bp.disconnect(); ng.disconnect(); } catch (err) {} };
+    }
+  };
+
   // ---------------- per-frame control --------------------------------
   AudioEngine.prototype.update = function (dt, st) {
     if (dt > 0.1) dt = 0.1;
@@ -640,6 +717,16 @@
     this.nightK += ((st.night || 0) - this.nightK) * slow;
     this.dayK += ((st.dayK !== undefined ? st.dayK : 1 - (st.night || 0)) - this.dayK) * slow;
     this.warmK += ((st.warm || 0) - this.warmK) * slow;
+
+    // weather mix (rain / snow / storm / cloud / wind / fog)
+    const wxIn = st.weather || {};
+    const wSl = 1 - Math.exp(-dt * 1.25);
+    this.rainK += ((wxIn.rain || 0) - this.rainK) * wSl;
+    this.snowK += ((wxIn.snow || 0) - this.snowK) * wSl;
+    this.stormK += ((wxIn.storm || 0) - this.stormK) * wSl;
+    this.cloudK += ((wxIn.cloud || 0) - this.cloudK) * wSl;
+    this.windK += ((wxIn.wind || 0) - this.windK) * wSl;
+    this.fogK += ((wxIn.fog || 0) - this.fogK) * wSl;
 
     // ----- bridge expansion joints (crossed while driving forward)
     const prevS = this.prevS;
@@ -716,10 +803,24 @@
     const dry = 1 - 0.94 * tun;
     const nature = 1 - 0.85 * b.snow - 0.65 * b.volc;
     const rLife = (0.55 * b.forest + 0.75 * b.meadow + 0.30 * b.desert + 0.22 * b.coast) * Math.max(0, nature);
-    const nightLife = this.nightK * rLife * dry;
-    const dayLife = this.dayK * rLife * dry;
-    const birdK = dayLife * (0.78 + 0.42 * this.warmK) + this.dayK * b.snow * 0.05 * dry;
-    const owlK = this.nightK * (0.85 * b.forest + 0.55 * b.meadow) * dry;
+    // bad weather hushes birds, crickets and cicadas
+    const wxMute = clamp(1.0 - (this.rainK * 0.82 + this.stormK * 0.24 + this.snowK * 0.55
+                             + this.cloudK * 0.22 + this.fogK * 0.18), 0.0, 1.0);
+    const nightLife = this.nightK * rLife * dry * wxMute;
+    const dayLife = this.dayK * rLife * dry * wxMute;
+    const birdK = dayLife * (0.78 + 0.42 * this.warmK) + this.dayK * b.snow * 0.05 * dry * wxMute;
+    const owlK = this.nightK * (0.85 * b.forest + 0.55 * b.meadow) * dry * wxMute;
+
+    // rain bed: bright hiss + soft pink body + low rumble under storms
+    const rainHiT = (0.095 * this.rainK + 0.055 * this.stormK) * (0.82 + 0.18 * gust) * dry;
+    const rainMidT = (0.155 * this.rainK + 0.080 * this.stormK) * (0.86 + 0.14 * gust) * dry;
+    const rainLowT = (0.020 * this.rainK + 0.160 * this.stormK) * (0.72 + 0.28 * gust) * (1 - 0.55 * tun);
+    const wxWindT = (0.045 * this.windK + 0.085 * this.stormK) * (0.55 + 0.45 * gust) * (1 - 0.80 * tun);
+    const wGl = 1 - Math.exp(-dt * 2.6);
+    this.rainHi += (rainHiT - this.rainHi) * wGl;
+    this.rainMid += (rainMidT - this.rainMid) * wGl;
+    this.rainLow += (rainLowT - this.rainLow) * wGl;
+    this.wxWind += (wxWindT - this.wxWind) * wGl;
     const wave = Math.pow(0.5 + 0.5 * Math.sin(this.animT * 0.85 + Math.sin(this.animT * 0.23) * 1.6), 1.6);
     // coast stretches always carry the surf in and out, on top of lake/bridge proximity
     const wk = Math.min(1, this.waterK + b.coast * 0.55) * dry;
@@ -745,11 +846,16 @@
 
       n.rustleGain.gain.value = (0.050 * b.forest + 0.032 * b.meadow + 0.016 * b.desert) * (0.55 + 0.45 * gust) * dry;
       n.cricketsGain.gain.value = 0.24 * nightLife;
-      n.cicadaGain.gain.value = 0.075 * this.dayK * b.desert * dry * (0.6 + 0.4 * Math.sin(this.animT * 0.13 + 1.0));
-      n.waterGain.gain.value = wk * (0.065 + 0.105 * wave);
+      n.cicadaGain.gain.value = 0.075 * this.dayK * b.desert * dry * wxMute * (0.6 + 0.4 * Math.sin(this.animT * 0.13 + 1.0));
+      n.waterGain.gain.value = wk * (0.065 + 0.105 * wave) * (1 + 0.35 * this.rainK);
       n.lapGain.gain.value = wk * (0.008 + 0.022 * Math.pow(1 - wave, 2.0));
       n.volcGain.gain.value = b.volc * (0.16 + 0.20 * (0.5 + 0.5 * Math.sin(this.animT * 0.31 + Math.sin(this.animT * 0.13) * 2.0))) * (1 - 0.5 * tun);
       n.snowGain.gain.value = b.snow * (0.04 + 0.06 * gust + 0.06 * spK) * dry;
+      n.rainHiGain.gain.value = this.rainHi;
+      n.rainMidGain.gain.value = this.rainMid;
+      n.rainLowGain.gain.value = this.rainLow;
+      n.wxWindGain.gain.value = this.wxWind;
+      n.wxWindBP.frequency.value = 245 + 170 * gust + 90 * this.stormK;
     }
 
     // ----- scheduled ambience voices (only while the context runs)

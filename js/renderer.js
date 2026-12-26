@@ -113,28 +113,34 @@
       tunnelSeg: lib.makeTunnelSegment, tunnelLamp: lib.makeTunnelLamp,
       portal: lib.makePortal, bridgeDeck: lib.makeBridgeDeck,
       bridgePier: lib.makeBridgePier, abutment: lib.makeAbutment,
-      lampPost: lib.makeLampPost, lampOrb: lib.makeLampOrb
+      lampPost: lib.makeLampPost, lampOrb: lib.makeLampOrb,
+      bldTower: lib.makeBldTower, bldOffice: lib.makeBldOffice,
+      bldMid: lib.makeBldMid, bldLow: lib.makeBldLow,
+      bldPad: lib.makeCitySlab, cityWalk: lib.makeCitySlab
     };
     for (const type in builders) this.propMeshes[type] = this.makeStaticMesh(builders[type]());
 
     this.carBody = this.makeStaticMesh(lib.makeCarBody());
     this.carWheel = this.makeStaticMesh(lib.makeWheel());
+    this.carBodyHi = this.makeStaticMesh(lib.makePlayerCar());
+    this.carWheelHi = this.makeStaticMesh(lib.makePlayerWheel());
 
-    // road dynamic buffers
-    const maxRows = Math.ceil((48 + 560) / 2) + 2;
-    const maxVerts = maxRows * DD.TerrainSys.ROAD_T.length;
+    // road dynamic buffers (sized for two branch ribbons inside forks)
+    const maxVerts = DD.TerrainSys.ROAD_CAP_VERTS;
     this.roadVAO = gl.createVertexArray();
     gl.bindVertexArray(this.roadVAO);
     this.roadVBO = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, this.roadVBO);
-    gl.bufferData(gl.ARRAY_BUFFER, maxVerts * 36, gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, maxVerts * 40, gl.DYNAMIC_DRAW);
     this.roadEBO = gl.createBuffer();
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.roadEBO);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, (maxRows - 1) * 6 * 6 * 2, gl.DYNAMIC_DRAW);
-    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 36, 0);
-    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 36, 12);
-    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 36, 24);
-    gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 36, 28);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, DD.TerrainSys.ROAD_CAP_INDEX * 2, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 40, 0);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 40, 12);
+    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 40, 24);
+    gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 40, 28);
+    gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 1, gl.FLOAT, false, 40, 32);
+    gl.enableVertexAttribArray(5); gl.vertexAttribPointer(5, 1, gl.FLOAT, false, 40, 36);
     gl.bindVertexArray(null);
 
     this.targets = null;
@@ -286,6 +292,12 @@
     if (u.uFogDensity) gl.uniform1f(u.uFogDensity, st.fogDensity);
     if (u.uTime) gl.uniform1f(u.uTime, st.time);
     if (u.uNight) gl.uniform1f(u.uNight, st.night);
+    // weather uniforms (ignored by programs that do not declare them)
+    if (u.uWet) gl.uniform1f(u.uWet, st.wet || 0);
+    if (u.uSnowCover) gl.uniform1f(u.uSnowCover, st.snowCover || 0);
+    if (u.uRainAmt) gl.uniform1f(u.uRainAmt, st.rain || 0);
+    if (u.uLights) gl.uniform1f(u.uLights, st.lights === undefined ? st.night : st.lights);
+    if (u.uOvercast) gl.uniform1f(u.uOvercast, st.overcast || 0);
   };
 
   Renderer.prototype.beginFrame = function (st) {
@@ -320,6 +332,9 @@
     gl.uniform3f(p.u.uZenith, st.zenith[0], st.zenith[1], st.zenith[2]);
     gl.uniform3f(p.u.uAmbCloud, st.ambSky[0], st.ambSky[1], st.ambSky[2]);
     gl.uniform3f(p.u.uSunDir, st.sunDir.x, st.sunDir.y, st.sunDir.z);
+    if (p.u.uGray) gl.uniform1f(p.u.uGray, st.overcast || 0);
+    if (p.u.uStorm) gl.uniform1f(p.u.uStorm, st.storm || 0);
+    if (p.u.uFlash) gl.uniform1f(p.u.uFlash, st.flash || 0);
     this.setCommon(p, st);
     gl.bindVertexArray(this.fsVAO);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -394,13 +409,13 @@
     if (p.u.uTunnel) gl.uniform1f(p.u.uTunnel, car.tunnel || 0);
 
     gl.uniformMatrix4fv(p.u.uModel, false, car.bodyMat);
-    gl.bindVertexArray(this.carBody.vao);
-    gl.drawElements(gl.TRIANGLES, this.carBody.count, gl.UNSIGNED_SHORT, 0);
+    gl.bindVertexArray(this.carBodyHi.vao);
+    gl.drawElements(gl.TRIANGLES, this.carBodyHi.count, gl.UNSIGNED_SHORT, 0);
 
-    gl.bindVertexArray(this.carWheel.vao);
+    gl.bindVertexArray(this.carWheelHi.vao);
     for (let i = 0; i < car.wheels.length; i++) {
       gl.uniformMatrix4fv(p.u.uModel, false, car.wheels[i]);
-      gl.drawElements(gl.TRIANGLES, this.carWheel.count, gl.UNSIGNED_SHORT, 0);
+      gl.drawElements(gl.TRIANGLES, this.carWheelHi.count, gl.UNSIGNED_SHORT, 0);
     }
     gl.bindVertexArray(null);
   };
@@ -476,6 +491,19 @@
     gl.uniform1f(P.composite.u.uTime, post.time);
     gl.uniform1f(P.composite.u.uSpeedBlur, post.speedBlur);
     gl.uniform1f(P.composite.u.uVignette, post.vignette);
+    // weather overlays
+    const uc = P.composite.u;
+    if (uc.uAspect) gl.uniform1f(uc.uAspect, t.w / t.h);
+    if (uc.uRainAmt) gl.uniform1f(uc.uRainAmt, post.rain || 0);
+    if (uc.uSnowAmt) gl.uniform1f(uc.uSnowAmt, post.snow || 0);
+    if (uc.uFogAmt) gl.uniform1f(uc.uFogAmt, post.mist || 0);
+    if (uc.uFlash) gl.uniform1f(uc.uFlash, post.flash || 0);
+    if (uc.uShelter) gl.uniform1f(uc.uShelter, post.shelter || 0);
+    const rt = post.rainTint || [0.78, 0.85, 0.94], stn = post.snowTint || [0.96, 0.98, 1.0];
+    const mc = post.mistColor || [0.55, 0.60, 0.65];
+    if (uc.uRainTint) gl.uniform3f(uc.uRainTint, rt[0], rt[1], rt[2]);
+    if (uc.uSnowTint) gl.uniform3f(uc.uSnowTint, stn[0], stn[1], stn[2]);
+    if (uc.uMistColor) gl.uniform3f(uc.uMistColor, mc[0], mc[1], mc[2]);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindVertexArray(null);
     gl.activeTexture(gl.TEXTURE0);

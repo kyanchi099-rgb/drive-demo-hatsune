@@ -16,6 +16,12 @@ uniform vec3 uZenith;
 uniform float uFogDensity;
 uniform float uTime;
 uniform float uNight;
+// weather state shared by every surface shader
+uniform float uWet;         // 0..1 rain-soaked ground / road / car
+uniform float uSnowCover;   // 0..1 settled snow on upward-facing surfaces
+uniform float uRainAmt;     // 0..1 active rainfall (puddle ripples, water pocks)
+uniform float uLights;      // 0..1 headlights needed (night OR low visibility)
+uniform float uOvercast;    // 0..1 thick cloud deck (fades cloud shadows)
 
 float hash21(vec2 p) {
   p = fract(p * vec2(123.34, 456.21));
@@ -41,7 +47,7 @@ float cloudShadow(vec3 world) {
   if (uNight > 0.95) return 0.0;
   vec2 p = world.xz * 0.00135 + uTime * vec2(0.010, 0.005);
   float c = vnoise(p * 2.6 + 7.3);
-  return smoothstep(0.62, 0.82, c) * (1.0 - uNight);
+  return smoothstep(0.62, 0.82, c) * (1.0 - uNight) * (1.0 - 0.65 * clamp(uOvercast, 0.0, 1.0));
 }
 
 vec3 applyFog(vec3 col, vec3 world) {
@@ -174,22 +180,36 @@ void main() {
   }
   albedo = mix(albedo, snowCol, snowMix);
 
-  // darkening and gloss right at the waterline
+  // ---- weather: settled snow cover on flat / upward ground ----------
+  float wxSnow = clamp(uSnowCover, 0.0, 1.0)
+               * smoothstep(0.34, 0.86, N.y + (mid - 0.5) * 0.34 + (macro - 0.5) * 0.16);
+  wxSnow *= 1.0 - rockM * 0.55;                 // steep rock sheds snow
+  vec3 wxSnowCol = snowCol * (0.93 + 0.07 * fine) * 0.96;
+  albedo = mix(albedo, wxSnowCol, wxSnow * 0.94);
+
+  // ---- weather: rain soaks and darkens the ground -------------------
+  float damp = clamp(uWet, 0.0, 1.0) * (1.0 - wxSnow * 0.86) * (1.0 - snowMix * 0.8);
+  albedo *= mix(1.0, 0.58, damp * (0.72 + 0.28 * (1.0 - vegM * 0.5)));
+
+  // darkening and gloss right at the waterline (always wet)
   float wet = smoothstep(4.05, 3.05, vWorld.y);
   albedo *= mix(1.0, 0.50, wet);
 
-  float spec = mix(0.02, 0.30, wet) + 0.10 * snowMix + 0.05 * sandM;
-  vec3 col = shadeWorld(albedo, N, V, 0.0, spec, mix(26.0, 84.0, wet), vWorld);
+  float spec = mix(0.02, 0.30, wet) + 0.10 * snowMix + 0.05 * sandM
+             + damp * 0.30 + wxSnow * 0.08;
+  float gloss = mix(26.0, 84.0, max(wet, max(damp * 0.85, wxSnow * 0.25)));
+  vec3 col = shadeWorld(albedo, N, V, 0.0, spec, gloss, vWorld);
 
   // grazing sky reflection on wet banks and snow
   vec3 R = reflect(-V, N);
   float fres = pow(1.0 - max(dot(N, V), 0.0), 4.0);
-  col += skyReflect(R) * fres * (0.07 + 0.42 * wet + 0.12 * snowMix);
+  col += skyReflect(R) * fres * (0.07 + 0.42 * wet + 0.12 * snowMix + 0.34 * damp + 0.05 * wxSnow);
 
-  // snow crystal glints
-  if (snowMix > 0.01 && detailFade > 0.02) {
+  // snow crystal glints (alpine caps and fresh weather snow)
+  float glintM = max(snowMix, wxSnow * 0.8);
+  if (glintM > 0.01 && detailFade > 0.02) {
     float glint = smoothstep(0.86, 0.99, vnoise(vWorld.xz * 13.0 + vWorld.y * 3.0));
-    col += uSunColor * glint * snowMix * detailFade * 0.55 * max(dot(N, uLightDir), 0.0);
+    col += uSunColor * glint * glintM * detailFade * 0.55 * max(dot(N, uLightDir), 0.0);
   }
 
   col = applyFog(col, vWorld);
@@ -279,6 +299,44 @@ void main() {
     return;
   }
 
+  // city buildings (flag -4): windows (dark blue vertex colour) get sky
+  // reflections by day and warm lit-room glow at night; masonry walls are
+  // matte with faint floor banding
+  float building = step(abs(flag + 4.0), 0.25);
+  if (building > 0.5) {
+    float glass = step(vColor.r, 0.18);
+    if (glass > 0.5) {
+      // one random state per roughly window-sized cell on this facade
+      float fy = floor(vWorld.y * 0.34);
+      float along = abs(N.x) > 0.5 ? vWorld.z : vWorld.x;
+      float bx = floor(along * 0.42 + N.x * 3.0 + N.z * 3.0);
+      float r1 = hash21(vec2(fy * 1.37 + 3.1, bx * 2.11 + 7.7));
+      float r2 = hash21(vec2(fy * 0.73 + bx * 5.3, 1.9));
+      float lit = step(0.50, r1 * 0.62 + r2 * 0.38);
+      vec3 R = reflect(-V, N);
+      float fres = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+      // warm tungsten / soft cream, with the odd cool office fluorescent
+      vec3 warm = mix(vec3(1.0, 0.68, 0.34), vec3(1.0, 0.86, 0.66), smoothstep(0.25, 0.68, r1));
+      vec3 litCol = mix(warm, vec3(0.74, 0.86, 1.0), step(0.87, r2));
+      vec3 col = albedo * (uSunColor * 0.22 + uAmbSky * 0.9);
+      col += skyReflect(R) * (0.34 + 0.44 * fres) * (1.0 - 0.55 * uNight);
+      vec3 Hh = normalize(uLightDir + V);
+      col += uSunColor * pow(max(dot(N, Hh), 0.0), 64.0) * 0.9 * (1.0 - uNight);
+      float on = smoothstep(0.08, 0.48, uNight);
+      col = mix(col, litCol * (1.10 + 0.55 * uNight) * (0.72 + 0.45 * r2), on * lit);
+      oColor = vec4(applyFog(col, vWorld), 1.0);
+      return;
+    }
+    float band = 0.95 + 0.05 * cos(vWorld.y * 2.05);
+    // snow settles on roofs and upward ledges
+    float roofSnow = smoothstep(0.45, 0.88, N.y) * clamp(uSnowCover, 0.0, 1.0);
+    vec3 bAlbedo = mix(albedo * band, vec3(0.80, 0.86, 0.95) * (0.90 + 0.10 * variation), roofSnow * 0.90);
+    bAlbedo *= mix(1.0, 0.68, clamp(uWet, 0.0, 1.0) * (1.0 - roofSnow * 0.9));
+    vec3 wcol = shadeWorld(bAlbedo, N, V, 0.12, 0.05 + roofSnow * 0.12, mix(18.0, 46.0, roofSnow), vWorld);
+    oColor = vec4(applyFog(wcol, vWorld), 1.0);
+    return;
+  }
+
   // thin grass blades scatter light diffusely: tilt normals upward softly
   N = normalize(mix(N, vec3(0.0, 1.0, 0.0), 0.50 * grassK));
 
@@ -286,8 +344,17 @@ void main() {
   float leafVar = vnoise(vWorld.xz * 2.1 + vWorld.y * 1.7);
   albedo *= mix(1.0, 0.80 + 0.42 * leafVar, foliage * 0.75);
 
+  // weather snow caps on canopies, rocks, posts and grass; rain darkens surfaces
+  float snowCap = clamp(uSnowCover, 0.0, 1.0)
+                * smoothstep(0.30, 0.86, N.y + (leafVar - 0.5) * 0.28);
+  snowCap *= mix(1.0, 0.62, grassK);
+  snowCap *= mix(1.0, 0.72, foliage * step(flag, -0.5));   // railings/posts collect a little less
+  vec3 snowLin = vec3(0.80, 0.86, 0.95) * (0.90 + 0.12 * leafVar);
+  albedo = mix(albedo, snowLin, snowCap * 0.90);
+  albedo *= mix(1.0, 0.70, clamp(uWet, 0.0, 1.0) * (1.0 - snowCap * 0.85) * (0.65 + 0.35 * foliage));
+
   // wrapped diffuse makes needle cones and leaf clumps read softly
-  vec3 col = shadeWorld(albedo, N, V, 0.36 * foliage + 0.30 * grassK, 0.04, 20.0, vWorld);
+  vec3 col = shadeWorld(albedo, N, V, 0.36 * foliage + 0.30 * grassK, 0.04 + snowCap * 0.08, mix(20.0, 48.0, snowCap), vWorld);
 
   // translucency: sunlight passing through needles / leaves when looking toward the sun
   float back = pow(max(dot(-V, uLightDir), 0.0), 1.6);
@@ -392,6 +459,14 @@ void main() {
   col += albedo * isLamp * (3.0 + 3.8 * uNight);
   col += vec3(1.0, 0.06, 0.025) * isTail * (0.55 + 2.1 * uNight + 1.5 * uBrake);
 
+  // weather: rain beads make the paint glossier, snow dusts the upper panels
+  float wetK = clamp(uWet, 0.0, 1.0);
+  col += skyR * isPaint * wetK * (0.05 + 0.10 * fres);
+  float snowDust = clamp(uSnowCover, 0.0, 1.0) * smoothstep(0.52, 0.95, N.y)
+                 * (1.0 - isGlass) * (1.0 - isLamp) * (1.0 - isTail) * (1.0 - tunK);
+  vec3 dustCol = vec3(0.72, 0.78, 0.87) * (keyCol * ndl * 0.75 + amb * 1.15);
+  col = mix(col, dustCol, snowDust * 0.52);
+
   col = applyFog(col, vWorld);
   oColor = vec4(col, 1.0);
 }`;
@@ -429,6 +504,13 @@ void main() {
   float hx = waveH(p + vec2(e, 0.0));
   float hz = waveH(p + vec2(0.0, e));
   vec3 N = normalize(vec3((h0 - hx) * 2.6, 1.0, (h0 - hz) * 2.6));
+  // rain pocks roughen the surface with lots of tiny fast ripples
+  if (uRainAmt > 0.01) {
+    vec2 rp = p * 2.6;
+    vec2 pr = vec2(vnoise(rp + vec2(uTime * 2.3, uTime * 0.9)),
+                   vnoise(rp * 1.37 + vec2(-uTime * 1.7, uTime * 2.6) + 7.0)) - 0.5;
+    N = normalize(N + vec3(pr.x, 0.0, pr.y) * (0.28 * clamp(uRainAmt, 0.0, 1.0)));
+  }
   vec3 toCam = uCamPos - vWorld;
   float dist = length(toCam);
   vec3 V = toCam / max(dist, 1e-4);
@@ -464,13 +546,17 @@ layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNormal;
 layout(location=2) in float aT;
 layout(location=3) in float aS;
+layout(location=4) in float aM;
+layout(location=5) in float aM2;
 uniform mat4 uViewProj;
 out vec3 vWorld;
 out vec3 vNormal;
-out float vT;
+out float vTRaw;
 out float vS;
+out float vM;
+out float vM2;
 void main() {
-  vWorld = aPos; vNormal = aNormal; vT = aT; vS = aS;
+  vWorld = aPos; vNormal = aNormal; vTRaw = aT; vS = aS; vM = aM; vM2 = aM2;
   gl_Position = uViewProj * vec4(aPos, 1.0);
 }`;
 
@@ -485,8 +571,10 @@ uniform vec3 uCar2Fwd;
 uniform float uCar2On;
 in vec3 vWorld;
 in vec3 vNormal;
-in float vT;
+in float vTRaw;
 in float vS;
+in float vM;
+in float vM2;
 out vec4 oColor;
 
 float band(float x, float c, float w) {
@@ -523,6 +611,12 @@ void main() {
   vec3 toCam = uCamPos - vWorld;
   float camDist = length(toCam);
   vec3 V = toCam / max(camDist, 1e-4);
+  // vTRaw is the world lateral offset and vM / vM2 are the two branch
+  // centres of the widened split ribbon; plain strips pass aT as a local
+  // coordinate with vM = vM2 = 0. Map each pixel to its nearest branch.
+  float tA = vTRaw - vM;
+  float tB = vTRaw - vM2;
+  float vT = abs(tA) < abs(tB) ? tA : tB;
   float at = abs(vT);
   float gravelM = smoothstep(7.10, 7.32, at);
   float paved = 1.0 - gravelM;
@@ -555,6 +649,23 @@ void main() {
 
   vec3 albedo = mix(asphalt, gravel, gravelM);
 
+  // --- weather masks: standing water, rain sheen, plough-cleared snow --
+  float wetWx = clamp(uWet, 0.0, 1.0);
+  float snowWx = clamp(uSnowCover, 0.0, 1.0);
+  float rainWx = clamp(uRainAmt, 0.0, 1.0);
+  float pnoise = 0.60 * vnoise(vec2(vT * 0.52 + 3.0, vS * 0.15))
+               + 0.40 * vnoise(vec2(vT * 1.35, vS * 0.47) + 11.0);
+  // water gathers in wheel ruts and shallow hollows
+  float puddle = smoothstep(0.50, 0.68, pnoise + track * 0.07)
+               * wetWx * paved * (1.0 - snowWx * 0.9);
+  puddle = clamp(puddle, 0.0, 1.0);
+  float slushN = vnoise(vec2(vT * 0.8 + 5.0, vS * 0.22));
+  float shoulderSnow = smoothstep(5.05, 6.80, at);
+  float trackSnow = smoothstep(0.55, 0.78, slushN) * smoothstep(2.5, 5.7, at) * (1.0 - 0.84 * track);
+  float roadSnow = snowWx * clamp(shoulderSnow * 0.94 + trackSnow * 0.74 + gravelM * 0.82, 0.0, 1.0);
+  roadSnow = clamp(roadSnow, 0.0, 1.0);
+  vec3 snowRoadCol = vec3(0.62, 0.67, 0.75) * (0.86 + 0.22 * agg);
+
   // --- markings: worn paint, realistic widths ------------------------
   float wear = 0.50 + 0.50 * smoothstep(0.25, 0.68,
       vnoise(vec2(vT * 2.1, vS * 0.8)) * 0.6 + blotch * 0.4);
@@ -563,6 +674,7 @@ void main() {
   float dash = smoothstep(0.0, 0.015, dashS) * (1.0 - smoothstep(0.36, 0.375, dashS));
   float centreDash = band(vT, 0.0, 0.085) * dash;
   float white = clamp((edgeLine + centreDash) * paved, 0.0, 1.0) * wear;
+  white *= (1.0 - roadSnow * 0.90) * (1.0 - puddle * 0.30);
   vec3 paint = mix(vec3(0.52, 0.53, 0.52), vec3(0.66, 0.64, 0.58), 0.35);
   albedo = mix(albedo, paint, white * 0.90);
 
@@ -573,14 +685,43 @@ void main() {
     albedo *= 1.0 - 0.30 * oil;
   }
 
-  // --- lighting ------------------------------------------------------
-  vec3 col = shadeWorld(albedo, N, V, 0.0, mix(0.10, 0.50, white) + 0.06, 42.0, vWorld);
+  // wet asphalt is darker and richer; snow lies on shoulders and slush patches
+  albedo *= mix(1.0, 0.56, wetWx * (0.72 + 0.28 * blotch) * (1.0 - puddle * 0.25));
+  albedo = mix(albedo, snowRoadCol, roadSnow);
+  albedo *= mix(1.0, 0.66, puddle);
 
-  // grazing-angle sky sheen (worn / slightly damp patches)
-  float graze = pow(1.0 - max(dot(N, V), 0.0), 5.0);
-  vec3 Rr = reflect(-V, N);
+  // --- rain ripples in puddles ----------------------------------------
+  vec3 Nw = N;
+  float ring = 0.0;
+  if (puddle > 0.01) {
+    vec2 rp = vec2(vT * 3.4, vS * 2.1);
+    vec2 rn = vec2(vnoise(rp + vec2(uTime * 1.9, uTime * 0.7)),
+                   vnoise(rp * 1.3 + vec2(-uTime * 1.4, uTime * 2.2) + 5.0)) - 0.5;
+    Nw = normalize(Nw + vec3(rn.x, 0.0, rn.y) * (0.09 + 0.20 * rainWx) * puddle);
+    // one expanding raindrop ring per small cell
+    vec2 rc = vec2(vT, vS) * 2.3;
+    vec2 rci = floor(rc);
+    vec2 rcf = fract(rc) - 0.5;
+    float rrnd = hash21(rci + 1.7);
+    float rph = fract(uTime * (0.85 + 0.55 * rrnd) + rrnd * 9.0);
+    vec2 rcen = (vec2(hash21(rci + 4.1), hash21(rci + 8.3)) - 0.5) * 0.42;
+    float rr = length(rcf - rcen);
+    ring = smoothstep(0.058, 0.0, abs(rr - rph * 0.35)) * (1.0 - rph) * smoothstep(0.12, 0.5, rainWx) * puddle;
+  }
+
+  // --- lighting ------------------------------------------------------
+  float specAmt = mix(0.10, 0.50, white) + 0.06 + wetWx * 0.34 + puddle * 1.5 + roadSnow * 0.07;
+  float glossK = mix(42.0, 170.0, clamp(puddle + wetWx * 0.22, 0.0, 1.0));
+  vec3 col = shadeWorld(albedo, Nw, V, 0.0, specAmt, glossK, vWorld);
+
+  // grazing-angle sky sheen + mirror-like puddles
+  float graze = pow(1.0 - max(dot(Nw, V), 0.0), 5.0);
+  vec3 Rr = reflect(-V, Nw);
   float wetish = smoothstep(0.50, 0.78, tone) * 0.35;
-  col += skyReflect(Rr) * graze * (0.20 + wetish) * (1.0 - gravelM * 0.5);
+  col += skyReflect(Rr) * graze * (0.20 + wetish + wetWx * 0.48) * (1.0 - gravelM * 0.5)
+       * (1.0 - roadSnow * 0.7) * (1.0 - puddle * 0.45);
+  col = mix(col, skyReflect(Rr) * (0.80 + 0.20 * graze) + uSunColor * 0.035, puddle * 0.50);
+  col += skyReflect(Rr) * ring * 0.55;
 
   // --- inside tunnels: swap sunlight for warm lamp pools --------------
   float tunA = tunnelMask(vS, uTunnelA);
@@ -594,10 +735,11 @@ void main() {
     col = mix(col, tcol, tunK);
   }
 
-  // --- car contact shadows + twin headlight beams ---------------------
-  col = carEffect(col, albedo, vWorld - uCarPos, uCarFwd, 1.0, uNight);
+  // --- car contact shadows + twin headlight beams (on in poor visibility)
+  float beamK = clamp(uLights, 0.0, 1.0);
+  col = carEffect(col, albedo, vWorld - uCarPos, uCarFwd, 1.0, beamK);
   if (uCar2On > 0.5) {
-    col = carEffect(col, albedo, vWorld - uCar2Pos, uCar2Fwd, 1.0, uNight);
+    col = carEffect(col, albedo, vWorld - uCar2Pos, uCar2Fwd, 1.0, beamK);
   }
 
   col = applyFog(col, vWorld);

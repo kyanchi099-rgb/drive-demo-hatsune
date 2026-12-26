@@ -79,6 +79,34 @@
     };
   }
 
+  // ---- session seed --------------------------------------------------
+  // One random 32-bit seed per page load drives the road shape, biome slice,
+  // structures, forks, cities, props, traffic and Hatsune's chatter, so each
+  // run starts on a different course. ?seed=12345 in the URL replays a run.
+  function mixSeed(seed, salt) {
+    let h = ((seed >>> 0) ^ (salt >>> 0)) >>> 0;
+    h = Math.imul(h ^ (h >>> 16), 2246822519);
+    h = Math.imul(h ^ (h >>> 13), 3266489917);
+    return (h ^ (h >>> 16)) >>> 0;
+  }
+  function makeSeed() {
+    try {
+      const q = new URLSearchParams(window.location.search || '').get('seed');
+      if (q !== null && q !== '' && isFinite(+q)) return (+q) >>> 0;
+    } catch (e) {}
+    try {
+      const c = window.crypto;
+      if (c && c.getRandomValues) {
+        const b = new Uint32Array(1);
+        c.getRandomValues(b);
+        return b[0] >>> 0;
+      }
+    } catch (e) {}
+    return (Math.random() * 4294967296) >>> 0;
+  }
+  DD.seed = makeSeed();
+  DD.mixSeed = mixSeed;
+
   // ---- Vec3 ----------------------------------------------------------
   function v3(x, y, z) { return { x: x, y: y, z: z }; }
   function add(a, b) { return v3(a.x + b.x, a.y + b.y, a.z + b.z); }

@@ -7,6 +7,17 @@
   const sin = Math.sin, cos = Math.cos;
   const WATER = 3.0;      // global water plane height (also exported as DD.Terrain.WATER)
 
+  // ---- per-run layout seed -------------------------------------------
+  // Random harmonic phases bend/elevate the road differently each run, and a
+  // random world offset samples a fresh slice of the terrain/biome fields.
+  const TAU = Math.PI * 2;
+  const SEED = DD.seed >>> 0;
+  const lrnd = M.rng(DD.mixSeed(SEED, 0x0ad5eed1));
+  const PX0 = lrnd() * TAU, PX1 = lrnd() * TAU, PX2 = lrnd() * TAU;
+  const PY0 = lrnd() * TAU, PY1 = lrnd() * TAU;
+  const PCS = lrnd() * TAU;
+  const WOX = (lrnd() - 0.5) * 40000, WOZ = (lrnd() - 0.5) * 40000;
+
   // ======================= road centerline ============================
   // s = distance travelled (metres). The car moves towards -Z.
   const Road = {
@@ -15,23 +26,23 @@
     SHOULDER: 2.0,
 
     x: function (s) {
-      return 46 * sin(s * 0.0042) +
-             18 * sin(s * 0.0110 + 1.9) +
-              5 * sin(s * 0.0270 + 0.6);
+      return 46 * sin(s * 0.0042 + PX0) +
+             18 * sin(s * 0.0110 + 1.9 + PX1) +
+             5 * sin(s * 0.0270 + 0.6 + PX2);
     },
     y: function (s) {
       return 16 +
-             7 * sin(s * 0.0060 + 0.3) +
-             3 * sin(s * 0.0170 + 2.0);
+             7 * sin(s * 0.0060 + 0.3 + PY0) +
+             3 * sin(s * 0.0170 + 2.0 + PY1);
     },
     dx: function (s) {
-      return 46 * 0.0042 * cos(s * 0.0042) +
-             18 * 0.0110 * cos(s * 0.0110 + 1.9) +
-              5 * 0.0270 * cos(s * 0.0270 + 0.6);
+      return 46 * 0.0042 * cos(s * 0.0042 + PX0) +
+             18 * 0.0110 * cos(s * 0.0110 + 1.9 + PX1) +
+             5 * 0.0270 * cos(s * 0.0270 + 0.6 + PX2);
     },
     dy: function (s) {
-      return 7 * 0.0060 * cos(s * 0.0060 + 0.3) +
-             3 * 0.0170 * cos(s * 0.0170 + 2.0);
+      return 7 * 0.0060 * cos(s * 0.0060 + 0.3 + PY0) +
+             3 * 0.0170 * cos(s * 0.0170 + 2.0 + PY1);
     },
 
     // orthonormal frame: forward (down the road), right, up
@@ -52,18 +63,23 @@
     }
   };
 
-  // coast field: long stretches where the road runs beside the sea
+  // coast field: long stretches where the road runs beside the sea.
+  // Lower spatial frequencies than the other biome fields give coast runs of
+  // roughly 0.6-4 km (median around 1 km) while keeping the overall share ~22%.
   function coastField(wx, wz) {
-    return M.fbm2(wx * 0.00082 - 37.0, wz * 0.00082 + 23.0, 3) +
-           0.35 * M.fbm2(wx * 0.00036 + 14.0, wz * 0.00036 - 8.0, 2);
+    return M.fbm2(wx * 0.00048 + 1.7, wz * 0.00048 + 19.0, 3) +
+           0.40 * M.fbm2(wx * 0.00019 + 33.0, wz * 0.00019 - 26.7, 2);
   }
-  // which side is the sea on along the road (slowly varying, +1 = right)
+  // which side is the sea on along the road (slowly varying, +1 = right).
+  // The long wavelength keeps a whole coast stretch on one side; the phase
+  // places the zero crossings in the inland gaps between coast regions.
   function coastSide(s) {
-    return Math.sin(s * 0.00150 + 0.7) + 0.35 * Math.sin(s * 0.00047 - 2.1);
+    return Math.sin(s * 0.00060 + 3.64 + PCS) + 0.32 * Math.sin(s * 0.00024 + 5.57 + PCS * 0.7);
   }
 
   // ======================= biome field ================================
   function biomeAt(wx, wz) {
+    wx += WOX; wz += WOZ;
     const temp = M.fbm2(wx * 0.00110 + 11.3, wz * 0.00110 - 4.7, 3) +
                  0.35 * M.fbm2(wx * 0.00045 - 8.1, wz * 0.00045 + 3.3, 2);
     const moist = M.fbm2(wx * 0.00090 - 21.7, wz * 0.00090 + 13.9, 3) +
@@ -174,22 +190,26 @@
   }
 
   // ======================= terrain height =============================
-  function terrainHeight(s, t) {
+  // Base ground before bridges/tunnels/forks/cities modify it. Also used by
+  // the fork planner to test a candidate branch against the natural terrain
+  // without recursing into the structure modifiers.
+  function terrainBase(s, t) {
     const fr = Road.frame(s, Road._hf || (Road._hf = {}));
     const wx = fr.p.x + fr.r.x * t;
     const wz = fr.p.z + fr.r.z * t;
     const ry = fr.p.y;
     const d = Math.abs(t);
 
-    // rolling ground
-    let h = M.fbm2(wx * 0.0040 + 3.1, wz * 0.0040 - 7.7, 4) * 30;
-    h += M.fbm2(wx * 0.0160 - 9.0, wz * 0.0160 + 4.0, 3) * 3.2;
-    h += M.fbm2(wx * 0.0550, wz * 0.0550, 2) * 0.55;
+    // rolling ground (sampled through the per-run world offset)
+    const nx = wx + WOX, nz = wz + WOZ;
+    let h = M.fbm2(nx * 0.0040 + 3.1, nz * 0.0040 - 7.7, 4) * 30;
+    h += M.fbm2(nx * 0.0160 - 9.0, nz * 0.0160 + 4.0, 3) * 3.2;
+    h += M.fbm2(nx * 0.0550, nz * 0.0550, 2) * 0.55;
 
     // mountain ranges, only in some regions
     const mask = M.smoothstep(0.05, 0.62,
-      M.fbm2(wx * 0.00110 + 31.0, wz * 0.00110 - 17.0, 3));
-    const ridge = M.ridged2(wx * 0.00240, wz * 0.00240, 4);
+      M.fbm2(nx * 0.00110 + 31.0, nz * 0.00110 - 17.0, 3));
+    const ridge = M.ridged2(nx * 0.00240, nz * 0.00240, 4);
     h += mask * ridge * 165 * M.smoothstep(20, 130, d);
 
     // flatten to a bench around the road
@@ -201,7 +221,7 @@
 
     // lake basins: pull some low ground further down
     const lake = M.smoothstep(0.30, 0.62,
-      M.fbm2(wx * 0.0022 + 61.0, wz * 0.0022 - 44.0, 3)) * M.smoothstep(30, 90, d);
+      M.fbm2(nx * 0.0022 + 61.0, nz * 0.0022 - 44.0, 3)) * M.smoothstep(30, 90, d);
     y -= lake * 12;
 
     // coast: on the seaward side the ground shelves gently down into the sea
@@ -218,10 +238,14 @@
       }
     }
 
-    // bridges carve a lake gorge, tunnels raise a hill over the road
-    if (DD.Structs) y = DD.Structs.modify(s, t, y, ry);
-
     return y;
+  }
+
+  function terrainHeight(s, t) {
+    const y = terrainBase(s, t);
+    // bridges carve a lake gorge, tunnels raise a hill over the road,
+    // forks flatten their branch corridors, cities level a plateau
+    return DD.Structs ? DD.Structs.modify(s, t, y, Road.y(s)) : y;
   }
 
   DD.Road = Road;
@@ -229,5 +253,5 @@
     at: biomeAt, groundColor: groundColor, name: biomeName,
     haze: hazeColor, palettes: PAL, coastSide: coastSide
   };
-  DD.Terrain = { height: terrainHeight, WATER: WATER };
+  DD.Terrain = { height: terrainHeight, baseHeight: terrainBase, WATER: WATER };
 })(window.DD = window.DD || {});
